@@ -1,0 +1,47 @@
+name: Publish Mosaic
+on:
+  push:
+    branches: ['delivery/v*']
+permissions:
+  contents: write
+concurrency:
+  group: publish-mosaic
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify signed Windows package
+        run: |
+          set -euo pipefail
+          tag="$(basename "$GITHUB_REF_NAME")"
+          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          name="Mosaic-${tag#v}-windows-x64.zip"
+          test -s delivery/notes.md
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "FILE=$name" >> "$GITHUB_ENV"
+          cd delivery
+          node - "$name" <<'NODE'
+          const fs = require('node:fs'), crypto = require('node:crypto')
+          const name = process.argv[2]
+          const digest = crypto.createHash('sha256').update(fs.readFileSync(name)).digest('hex')
+          const publicKey = crypto.createPublicKey({format:'jwk', key:{
+            kty:'OKP', crv:'Ed25519', x:Buffer.from('La6vEYglTgOYzYcUr/GSOU9BMuT32BxrmXXCeKAhLTs=', 'base64').toString('base64url')
+          }})
+          const msg = Buffer.from(name + '\n' + digest + '\n')
+          if (!crypto.verify(null, msg, publicKey, Buffer.from(fs.readFileSync(name+'.sig','utf8').trim(),'base64')))
+            throw new Error('Mosaic release signature mismatch')
+          fs.writeFileSync('SHA256SUMS', digest+'  '+name+'\n')
+          NODE
+          test "$(unzip -Z1 "$name")" = "Mosaic.exe"
+      - name: Publish only verified release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" --target main --title "Mosaic $TAG" --notes-file delivery/notes.md \
+            "delivery/$FILE" "delivery/$FILE.sig" delivery/SHA256SUMS
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
